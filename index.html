@@ -9,6 +9,8 @@ main{max-width:760px;margin:0 auto;padding:32px 18px 48px}h1{margin:0 0 6px;font
 .app{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px 16px;text-decoration:none;color:inherit;display:block}
 .app b{display:block;font-size:17px}.app span{color:var(--mut);font-size:14px}.app small{display:block;margin-top:8px;font-size:12px}
 .app small a{color:var(--mut)}footer{margin-top:32px;font-size:13px;color:var(--mut)}footer a{color:inherit}
+#backup{scroll-margin-top:16px}.backup{margin-top:28px;background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px 18px}.backup h2{margin:0 0 6px;font-size:17px;font-weight:600}.backup p{margin:0;font-size:14px}
+.backup-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.backup button{font:inherit;font-size:14px;padding:7px 14px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);cursor:pointer}.backup button:hover{border-color:var(--mut)}.backup button:disabled{opacity:.6;cursor:default}.backup-status:not(:empty){margin-top:10px!important}
 </style></head><body><main>
 <h1>Pocket Kit Apps</h1>
 <p>Small web apps that work offline and keep everything on your device. There are no accounts, no servers, and no tracking. Open one in your browser and use "Add to Home screen" or "Install app" to keep it like a regular app.</p>
@@ -33,5 +35,195 @@ main{max-width:760px;margin:0 auto;padding:32px 18px 48px}h1{margin:0 0 6px;font
 <div class="app"><a href="https://github.com/Pocket-Kit-Apps/minimal-launcher" style="text-decoration:none;color:inherit"><b>Minimal</b><span>Minimalist OLED launcher for GrapheneOS (Android APK)</span></a><small><a href="https://github.com/Pocket-Kit-Apps/minimal-launcher/releases/latest/download/minimal-launcher.apk">Download APK</a> · <a href="https://github.com/Pocket-Kit-Apps/minimal-launcher">Source code</a></small></div>
 <div class="app"><a href="/source-setup/" style="text-decoration:none;color:inherit"><b>Source Setup</b><span>GrapheneOS setup guide and Obtainium exporter</span></a><small><a href="https://github.com/Pocket-Kit-Apps/source-setup">Source code</a></small></div>
 </div>
+<section id="backup" class="backup">
+<h2>Backup &amp; Restore All</h2>
+<p>Export all local data saved by Pocket Kit Apps on this browser into one JSON file, or restore a backup to move between browsers, launchers, or devices.</p>
+<div class="backup-actions"><button type="button" id="backup-export">Export backup</button><button type="button" id="backup-import">Restore backup</button><input type="file" id="backup-file" accept=".json,application/json" hidden></div>
+<p id="backup-status" class="backup-status" role="status" aria-live="polite"></p>
+</section>
+<script>
+(function(){
+"use strict";
+var FORMAT="pocket-kit-apps-backup";
+var statusEl=document.getElementById("backup-status");
+var exportBtn=document.getElementById("backup-export");
+var importBtn=document.getElementById("backup-import");
+var fileInput=document.getElementById("backup-file");
+function status(msg){statusEl.textContent=msg;}
+function plural(n,one,many){return n+" "+(n===1?one:many);}
+function req(r){return new Promise(function(res,rej){r.onsuccess=function(){res(r.result);};r.onerror=function(){rej(r.error);};});}
+function txDone(tx){return new Promise(function(res,rej){tx.oncomplete=function(){res();};tx.onerror=function(){rej(tx.error);};tx.onabort=function(){rej(tx.error||new Error("Transaction aborted"));};});}
+
+/* Structured values (Dates, binary data, Maps, Sets, undefined, special numbers) are tagged so they survive JSON. Plain JSON values are stored as-is. */
+function bytesToB64(buf){var b=new Uint8Array(buf),s="",i;for(i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}return btoa(s);}
+function b64ToBytes(s){var bin=atob(s),b=new Uint8Array(bin.length),i;for(i=0;i<bin.length;i++){b[i]=bin.charCodeAt(i);}return b;}
+async function encode(v){
+  if(v===undefined)return{$t:"undefined"};
+  if(typeof v==="number"){if(!isFinite(v)||Object.is(v,-0))return{$t:"number",v:Object.is(v,-0)?"-0":String(v)};return v;}
+  if(typeof v==="bigint")return{$t:"bigint",v:String(v)};
+  if(v===null||typeof v!=="object")return v;
+  if(v instanceof Date)return{$t:"date",v:isNaN(v.getTime())?null:v.toISOString()};
+  if(v instanceof RegExp)return{$t:"regexp",v:v.source,f:v.flags};
+  if(typeof Blob!=="undefined"&&v instanceof Blob)return{$t:"blob",type:v.type,v:bytesToB64(await v.arrayBuffer())};
+  if(v instanceof ArrayBuffer)return{$t:"arraybuffer",v:bytesToB64(v)};
+  if(ArrayBuffer.isView(v))return{$t:"typedarray",c:v.constructor.name,v:bytesToB64(v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength))};
+  if(v instanceof Map){var m=[];for(var e of v){m.push([await encode(e[0]),await encode(e[1])]);}return{$t:"map",v:m};}
+  if(v instanceof Set){var s=[];for(var x of v){s.push(await encode(x));}return{$t:"set",v:s};}
+  if(Array.isArray(v)){var a=[];for(var i=0;i<v.length;i++){a.push(i in v?await encode(v[i]):{$t:"hole"});}return a;}
+  var o={};
+  for(var k of Object.keys(v)){Object.defineProperty(o,k,{value:await encode(v[k]),enumerable:true,writable:true,configurable:true});}
+  return o;
+}
+function decode(v){
+  if(v===null||typeof v!=="object")return v;
+  if(Array.isArray(v))return v.map(function(x){return x&&x.$t==="hole"?undefined:decode(x);});
+  if(typeof v.$t==="string"){
+    switch(v.$t){
+      case "undefined":case "hole":return undefined;
+      case "number":return v.v==="-0"?-0:Number(v.v);
+      case "bigint":return BigInt(v.v);
+      case "date":return new Date(v.v===null?NaN:v.v);
+      case "regexp":return new RegExp(v.v,v.f);
+      case "blob":return new Blob([b64ToBytes(v.v)],{type:v.type||""});
+      case "arraybuffer":return b64ToBytes(v.v).buffer;
+      case "typedarray":var C=self[v.c]||Uint8Array,bytes=b64ToBytes(v.v);return C===DataView?new DataView(bytes.buffer):new C(bytes.buffer,0,Math.floor(bytes.length/(C.BYTES_PER_ELEMENT||1)));
+      case "map":return new Map(v.v.map(function(p){return [decode(p[0]),decode(p[1])];}));
+      case "set":return new Set(v.v.map(decode));
+    }
+  }
+  var o={};
+  for(var k of Object.keys(v)){Object.defineProperty(o,k,{value:decode(v[k]),enumerable:true,writable:true,configurable:true});}
+  return o;
+}
+
+function readLocalStorage(){
+  var out={},i,k;
+  try{for(i=0;i<localStorage.length;i++){k=localStorage.key(i);out[k]=localStorage.getItem(k);}}catch(e){}
+  return out;
+}
+function openDb(name,version,upgrade){
+  return new Promise(function(res,rej){
+    var r=version?indexedDB.open(name,version):indexedDB.open(name);
+    r.onupgradeneeded=function(){if(upgrade)upgrade(r.result,r.transaction);};
+    r.onsuccess=function(){res(r.result);};
+    r.onerror=function(){rej(r.error);};
+    r.onblocked=function(){rej(new Error("blocked"));};
+  });
+}
+async function readDb(name){
+  var db=await openDb(name);
+  try{
+    var names=Array.prototype.slice.call(db.objectStoreNames),stores=[];
+    if(names.length){
+      var tx=db.transaction(names,"readonly");
+      var raw=[];
+      for(var i=0;i<names.length;i++){
+        var os=tx.objectStore(names[i]),indexes=[],j;
+        for(j=0;j<os.indexNames.length;j++){var ix=os.index(os.indexNames[j]);indexes.push({name:ix.name,keyPath:ix.keyPath,unique:ix.unique,multiEntry:ix.multiEntry});}
+        var ks=await req(os.getAllKeys()),vs=await req(os.getAll());
+        raw.push({name:os.name,keyPath:os.keyPath===undefined?null:os.keyPath,autoIncrement:!!os.autoIncrement,indexes:indexes,ks:ks,vs:vs});
+      }
+      await txDone(tx);
+      for(var q=0;q<raw.length;q++){
+        var rr=raw[q],entries=[];
+        for(var z=0;z<rr.vs.length;z++){entries.push({key:await encode(rr.ks[z]),value:await encode(rr.vs[z])});}
+        stores.push({name:rr.name,keyPath:rr.keyPath,autoIncrement:rr.autoIncrement,indexes:rr.indexes,entries:entries});
+      }
+    }
+    return {name:db.name,version:db.version,stores:stores};
+  }finally{db.close();}
+}
+async function readIndexedDB(){
+  var out=[];
+  try{
+    if(!self.indexedDB||typeof indexedDB.databases!=="function")return out;
+    var list=await indexedDB.databases();
+    for(var i=0;i<list.length;i++){if(!list[i]||!list[i].name)continue;try{out.push(await readDb(list[i].name));}catch(e){}}
+  }catch(e){}
+  return out;
+}
+function fileDate(){var d=new Date(),p=function(n){return String(n).padStart(2,"0");};return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate());}
+function download(text,filename){
+  var url=URL.createObjectURL(new Blob([text],{type:"application/json"}));
+  var a=document.createElement("a");a.href=url;a.download=filename;a.rel="noopener";a.style.display="none";
+  document.body.appendChild(a);a.click();
+  setTimeout(function(){a.remove();URL.revokeObjectURL(url);},60000);
+}
+exportBtn.addEventListener("click",async function(){
+  exportBtn.disabled=true;status("Preparing backup\u2026");
+  try{
+    var ls=readLocalStorage(),dbs=await readIndexedDB();
+    var data={format:FORMAT,version:1,exportedAt:new Date().toISOString(),origin:location.origin,localStorage:ls,indexedDB:dbs};
+    var n=Object.keys(ls).length;
+    download(JSON.stringify(data,null,2),"pocket-kit-apps-backup-"+fileDate()+".json");
+    if(!n&&!dbs.length)status("Backup file created. There was no saved data yet.");
+    else status("Exported "+plural(n,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+".");
+  }catch(e){status("Export failed: "+(e&&e.message?e.message:e));}
+  exportBtn.disabled=false;
+});
+
+function validate(d){
+  if(!d||typeof d!=="object"||d.format!==FORMAT)throw new Error("This file is not a Pocket Kit Apps backup.");
+  if(d.version!==1)throw new Error("This backup uses an unsupported version ("+d.version+").");
+  if(!d.localStorage||typeof d.localStorage!=="object"||Array.isArray(d.localStorage))throw new Error("The backup is missing its localStorage data.");
+  if(d.indexedDB!==undefined&&!Array.isArray(d.indexedDB))throw new Error("The backup's IndexedDB data is damaged.");
+  (d.indexedDB||[]).forEach(function(db){
+    if(!db||typeof db.name!=="string"||!db.name||!Array.isArray(db.stores))throw new Error("The backup's IndexedDB data is damaged.");
+    db.stores.forEach(function(s){if(!s||typeof s.name!=="string"||!Array.isArray(s.entries))throw new Error("The backup's IndexedDB data is damaged.");});
+  });
+  return d;
+}
+function deleteDb(name){
+  return new Promise(function(res,rej){
+    var r=indexedDB.deleteDatabase(name);
+    r.onsuccess=function(){res();};
+    r.onerror=function(){rej(r.error);};
+    r.onblocked=function(){rej(new Error("\""+name+"\" is open in another tab or app. Close it and try again."));};
+  });
+}
+async function restoreDb(info){
+  await deleteDb(info.name);
+  var version=Math.max(1,Math.floor(Number(info.version))||1);
+  var db=await openDb(info.name,version,function(d){
+    info.stores.forEach(function(s){
+      var opts={autoIncrement:!!s.autoIncrement};
+      if(s.keyPath!==null&&s.keyPath!==undefined)opts.keyPath=s.keyPath;
+      var os=d.createObjectStore(s.name,opts);
+      (s.indexes||[]).forEach(function(ix){try{os.createIndex(ix.name,ix.keyPath,{unique:!!ix.unique,multiEntry:!!ix.multiEntry});}catch(e){}});
+    });
+  });
+  try{
+    if(info.stores.length){
+      var tx=db.transaction(info.stores.map(function(s){return s.name;}),"readwrite");
+      info.stores.forEach(function(s){
+        var os=tx.objectStore(s.name);
+        s.entries.forEach(function(en){
+          var value=decode(en.value);
+          if(os.keyPath!==null)os.put(value);else os.put(value,decode(en.key));
+        });
+      });
+      await txDone(tx);
+    }
+  }finally{db.close();}
+}
+async function importFile(file){
+  var data;
+  try{data=validate(JSON.parse(await file.text()));}
+  catch(e){status(e instanceof SyntaxError?"Restore failed: that file is not valid JSON.":"Restore failed: "+e.message);return;}
+  var lsKeys=Object.keys(data.localStorage),dbs=data.indexedDB||[];
+  var msg="Restore "+plural(lsKeys.length,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+" from this backup?\n\nMatching keys and databases on this device will be overwritten.";
+  if(!window.confirm(msg)){status("Restore cancelled. Nothing was changed.");return;}
+  var lsOk=0,dbOk=0,errors=[];
+  lsKeys.forEach(function(k){try{localStorage.setItem(k,String(data.localStorage[k]));lsOk++;}catch(e){errors.push("localStorage "+k);}});
+  for(var i=0;i<dbs.length;i++){try{await restoreDb(dbs[i]);dbOk++;}catch(e){errors.push(dbs[i].name+" ("+(e&&e.message?e.message:"error")+")");}}
+  var out="Restored "+plural(lsOk,"localStorage item","localStorage items")+" and "+plural(dbOk,"IndexedDB database","IndexedDB databases")+".";
+  if(errors.length)out+=" Could not restore: "+errors.join(", ")+".";
+  else out+=" Reopen any open apps to see the restored data.";
+  status(out);
+}
+importBtn.addEventListener("click",function(){fileInput.value="";fileInput.click();});
+fileInput.addEventListener("change",function(){var f=fileInput.files&&fileInput.files[0];if(f){status("Reading backup\u2026");importFile(f);}});
+})();
+</script>
 <footer>All apps are free and open source under the MIT license, provided as-is with no warranty. They are not actively maintained, so feel free to fork them and make your own changes. Because every app is served from this one site, the Backup app can export and restore data for all of them.</footer>
 </main></body></html>
