@@ -44,7 +44,9 @@ main{max-width:760px;margin:0 auto;padding:32px 18px 48px}h1{margin:0 0 6px;font
 <script>
 (function(){
 "use strict";
-var FORMAT="pocket-kit-apps-backup";
+var FORMAT="apps-backup";
+var LEGACY_FORMAT="pocket-kit-apps-backup";
+var NOTE="Plain JSON backup of on-device app data. Objects with __t are dates, blobs, files, binary data, maps, or sets. Save this file somewhere private.";
 var statusEl=document.getElementById("backup-status");
 var exportBtn=document.getElementById("backup-export");
 var importBtn=document.getElementById("backup-import");
@@ -53,30 +55,92 @@ function status(msg){statusEl.textContent=msg;}
 function plural(n,one,many){return n+" "+(n===1?one:many);}
 function req(r){return new Promise(function(res,rej){r.onsuccess=function(){res(r.result);};r.onerror=function(){rej(r.error);};});}
 function txDone(tx){return new Promise(function(res,rej){tx.oncomplete=function(){res();};tx.onerror=function(){rej(tx.error);};tx.onabort=function(){rej(tx.error||new Error("Transaction aborted"));};});}
+function has(o,k){return Object.prototype.hasOwnProperty.call(o,k);}
+function isObj(v){return !!v&&typeof v==="object"&&!Array.isArray(v);}
+function isIgnored(name){var n=String(name).toLowerCase();return n==="workbox"||n.indexOf("workbox-")===0||n.indexOf("workbox/")===0;}
+function def(o,k,v){Object.defineProperty(o,k,{value:v,enumerable:true,writable:true,configurable:true});}
 
-/* Structured values (Dates, binary data, Maps, Sets, undefined, special numbers) are tagged so they survive JSON. Plain JSON values are stored as-is. */
-function bytesToB64(buf){var b=new Uint8Array(buf),s="",i;for(i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}return btoa(s);}
-function b64ToBytes(s){var bin=atob(s),b=new Uint8Array(bin.length),i;for(i=0;i<bin.length;i++){b[i]=bin.charCodeAt(i);}return b;}
-async function encode(v){
-  if(v===undefined)return{$t:"undefined"};
-  if(typeof v==="number"){if(!isFinite(v)||Object.is(v,-0))return{$t:"number",v:Object.is(v,-0)?"-0":String(v)};return v;}
-  if(typeof v==="bigint")return{$t:"bigint",v:String(v)};
-  if(v===null||typeof v!=="object")return v;
-  if(v instanceof Date)return{$t:"date",v:isNaN(v.getTime())?null:v.toISOString()};
-  if(v instanceof RegExp)return{$t:"regexp",v:v.source,f:v.flags};
-  if(typeof Blob!=="undefined"&&v instanceof Blob)return{$t:"blob",type:v.type,v:bytesToB64(await v.arrayBuffer())};
-  if(v instanceof ArrayBuffer)return{$t:"arraybuffer",v:bytesToB64(v)};
-  if(ArrayBuffer.isView(v))return{$t:"typedarray",c:v.constructor.name,v:bytesToB64(v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength))};
-  if(v instanceof Map){var m=[];for(var e of v){m.push([await encode(e[0]),await encode(e[1])]);}return{$t:"map",v:m};}
-  if(v instanceof Set){var s=[];for(var x of v){s.push(await encode(x));}return{$t:"set",v:s};}
-  if(Array.isArray(v)){var a=[];for(var i=0;i<v.length;i++){a.push(i in v?await encode(v[i]):{$t:"hole"});}return a;}
+/* Codec identical to the Backup app: special values are tagged with "__t". */
+var MARK="__t";
+var TYPED={Uint8Array:Uint8Array,Uint8ClampedArray:Uint8ClampedArray,Uint16Array:Uint16Array,Uint32Array:Uint32Array,Int8Array:Int8Array,Int16Array:Int16Array,Int32Array:Int32Array,Float32Array:Float32Array,Float64Array:Float64Array,BigInt64Array:typeof BigInt64Array!=="undefined"?BigInt64Array:null,BigUint64Array:typeof BigUint64Array!=="undefined"?BigUint64Array:null};
+function bytesToB64(b){var s="",i;for(i=0;i<b.length;i+=32768){s+=String.fromCharCode.apply(null,b.subarray(i,i+32768));}return btoa(s);}
+function b64ToBytes(s){if(!s)return new Uint8Array(0);var bin=atob(s),b=new Uint8Array(bin.length),i;for(i=0;i<bin.length;i++){b[i]=bin.charCodeAt(i);}return b;}
+function tag(t,extra){var o={};o[MARK]=t;for(var k in extra){o[k]=extra[k];}return o;}
+async function encode(v,path){
+  path=path||"$";
+  if(v===null)return null;
+  if(v===undefined)return tag("undefined");
+  var kind=typeof v;
+  if(kind==="boolean"||kind==="string")return v;
+  if(kind==="number"){
+    if(Object.is(v,-0))return tag("number",{v:"-0"});
+    if(isNaN(v))return tag("number",{v:"NaN"});
+    if(v===Infinity)return tag("number",{v:"Infinity"});
+    if(v===-Infinity)return tag("number",{v:"-Infinity"});
+    return v;
+  }
+  if(kind==="bigint")return tag("bigint",{v:v.toString()});
+  if(kind==="symbol"||kind==="function")throw new Error("Can't store a "+kind+" at "+path+".");
+  if(v instanceof Date){var t=v.getTime();return tag("Date",{v:isNaN(t)?null:t});}
+  if(typeof File!=="undefined"&&v instanceof File)return tag("File",{mime:v.type,name:v.name,lastModified:v.lastModified,b64:bytesToB64(new Uint8Array(await v.arrayBuffer()))});
+  if(typeof Blob!=="undefined"&&v instanceof Blob)return tag("Blob",{mime:v.type,b64:bytesToB64(new Uint8Array(await v.arrayBuffer()))});
+  if(v instanceof ArrayBuffer)return tag("ArrayBuffer",{b64:bytesToB64(new Uint8Array(v))});
+  if(ArrayBuffer.isView(v)){
+    var bytes=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+    if(v instanceof DataView)return tag("DataView",{b64:bytesToB64(bytes)});
+    var ctor=(v.constructor&&v.constructor.name)||"Uint8Array";
+    if(!TYPED[ctor])throw new Error("Can't store a "+ctor+" at "+path+".");
+    return tag("TypedArray",{ctor:ctor,b64:bytesToB64(bytes)});
+  }
+  if(v instanceof RegExp)return tag("RegExp",{source:v.source,flags:v.flags});
+  if(v instanceof Map){var m=[],mi=0;for(var e of v){m.push([await encode(e[0],path),await encode(e[1],path)]);mi++;}return tag("Map",{v:m});}
+  if(v instanceof Set){var s=[];for(var x of v){s.push(await encode(x,path));}return tag("Set",{v:s});}
+  if(Array.isArray(v)){var a=[];for(var i=0;i<v.length;i++){a.push(has(v,i)?await encode(v[i],path):tag("hole"));}return a;}
+  var proto=Object.getPrototypeOf(v);
+  if(proto!==Object.prototype&&proto!==null){var nm=(v.constructor&&v.constructor.name)||"object";throw new Error("Can't store a "+nm+" at "+path+".");}
   var o={};
-  for(var k of Object.keys(v)){Object.defineProperty(o,k,{value:await encode(v[k]),enumerable:true,writable:true,configurable:true});}
+  for(var k of Object.keys(v)){def(o,k,await encode(v[k],path+"."+k));}
+  if(has(o,MARK))return tag("escape",{v:o});
   return o;
 }
+function damaged(){return new Error("This backup value is damaged.");}
 function decode(v){
+  if(v===null||typeof v==="boolean"||typeof v==="string"||typeof v==="number")return v;
+  if(Array.isArray(v)){var a=[];for(var i=0;i<v.length;i++){if(isObj(v[i])&&v[i][MARK]==="hole")continue;a[i]=decode(v[i]);}a.length=v.length;return a;}
+  if(!isObj(v))throw damaged();
+  var mark=v[MARK];
+  if(typeof mark!=="string")return plain(v);
+  switch(mark){
+    case "undefined":case "hole":return undefined;
+    case "escape":if(!isObj(v.v))throw damaged();return plain(v.v);
+    case "number":
+      if(v.v==="-0")return -0;if(v.v==="NaN")return NaN;if(v.v==="Infinity")return Infinity;if(v.v==="-Infinity")return -Infinity;
+      throw damaged();
+    case "bigint":if(typeof v.v!=="string")throw damaged();return BigInt(v.v);
+    case "Date":if(v.v===null)return new Date(NaN);if(typeof v.v!=="number")throw damaged();return new Date(v.v);
+    case "Blob":if(typeof v.b64!=="string")throw damaged();return new Blob([b64ToBytes(v.b64)],{type:typeof v.mime==="string"?v.mime:""});
+    case "File":if(typeof v.b64!=="string"||typeof v.name!=="string")throw damaged();return new File([b64ToBytes(v.b64)],v.name,{type:typeof v.mime==="string"?v.mime:"",lastModified:typeof v.lastModified==="number"?v.lastModified:0});
+    case "ArrayBuffer":if(typeof v.b64!=="string")throw damaged();return b64ToBytes(v.b64).buffer;
+    case "DataView":if(typeof v.b64!=="string")throw damaged();return new DataView(b64ToBytes(v.b64).buffer);
+    case "TypedArray":{
+      if(typeof v.b64!=="string"||typeof v.ctor!=="string")throw damaged();
+      var C=TYPED[v.ctor];if(!C)throw damaged();return new C(b64ToBytes(v.b64).buffer);
+    }
+    case "RegExp":if(typeof v.source!=="string"||typeof v.flags!=="string")throw damaged();return new RegExp(v.source,v.flags);
+    case "Map":{
+      if(!Array.isArray(v.v))throw damaged();
+      var m=new Map();v.v.forEach(function(p){if(!Array.isArray(p)||p.length!==2)throw damaged();m.set(decode(p[0]),decode(p[1]));});return m;
+    }
+    case "Set":{if(!Array.isArray(v.v))throw damaged();var s=new Set();v.v.forEach(function(x){s.add(decode(x));});return s;}
+  }
+  throw damaged();
+}
+function plain(v){var o={};for(var k of Object.keys(v)){def(o,k,decode(v[k]));}return o;}
+
+/* Decoder for the earlier hub format (pocket-kit-apps-backup v1), which tagged values with "$t". */
+function decodeLegacy(v){
   if(v===null||typeof v!=="object")return v;
-  if(Array.isArray(v))return v.map(function(x){return x&&x.$t==="hole"?undefined:decode(x);});
+  if(Array.isArray(v))return v.map(function(x){return isObj(x)&&x.$t==="hole"?undefined:decodeLegacy(x);});
   if(typeof v.$t==="string"){
     switch(v.$t){
       case "undefined":case "hole":return undefined;
@@ -86,26 +150,36 @@ function decode(v){
       case "regexp":return new RegExp(v.v,v.f);
       case "blob":return new Blob([b64ToBytes(v.v)],{type:v.type||""});
       case "arraybuffer":return b64ToBytes(v.v).buffer;
-      case "typedarray":var C=self[v.c]||Uint8Array,bytes=b64ToBytes(v.v);return C===DataView?new DataView(bytes.buffer):new C(bytes.buffer,0,Math.floor(bytes.length/(C.BYTES_PER_ELEMENT||1)));
-      case "map":return new Map(v.v.map(function(p){return [decode(p[0]),decode(p[1])];}));
-      case "set":return new Set(v.v.map(decode));
+      case "typedarray":var C=TYPED[v.c]||Uint8Array,bytes=b64ToBytes(v.v);return v.c==="DataView"?new DataView(bytes.buffer):new C(bytes.buffer,0,Math.floor(bytes.length/(C.BYTES_PER_ELEMENT||1)));
+      case "map":return new Map(v.v.map(function(p){return [decodeLegacy(p[0]),decodeLegacy(p[1])];}));
+      case "set":return new Set(v.v.map(decodeLegacy));
     }
   }
-  var o={};
-  for(var k of Object.keys(v)){Object.defineProperty(o,k,{value:decode(v[k]),enumerable:true,writable:true,configurable:true});}
-  return o;
+  var o={};for(var k of Object.keys(v)){def(o,k,decodeLegacy(v[k]));}return o;
+}
+
+/* Labels, matching the Backup app's known names. */
+var APPS={daybook:["daybook","Daybook"],todo:["todo","To-do"],notes:["notes","Notes"],cove:["cove","Cove"],mtg:["mtg","Commander Shelf"],cutlist:["cutlist","Cut List"],pantry:["pantry","Pantry"],gear:["gear","Gear"],kakeibo:["kakeibo","Kakeibo"],kindred:["kindred","Kindred"],backup:["backup","Backup"]};
+var DBS={daybook:"daybook",todo:"todo",notes:"notes",cove:"cove",noise:"cove","commander-shelf":"mtg",shelf:"mtg",mtg:"mtg",cutlist:"cutlist",pantry:"pantry",toolbox:"gear",gear:"gear",kakeibo:"kakeibo",kindred:"kindred",selfcare:"kindred",backup:"backup"};
+var PREFIXES=[["daybook.","daybook"],["cutlist.","cutlist"],["cove.","cove"],["toolbox-","gear"],["kakeibo-","kakeibo"],["kindred-","kindred"],["pantry-","pantry"],["notes-","notes"],["shelf-","mtg"],["todo-","todo"],["backup.","backup"]].sort(function(a,b){return b[0].length-a[0].length;});
+function labelsFor(dbs,entries){
+  var dl={},kl={};
+  dbs.forEach(function(d){if(has(DBS,d.name))dl[d.name]=APPS[DBS[d.name]][1];});
+  entries.forEach(function(e){for(var i=0;i<PREFIXES.length;i++){if(e.key.indexOf(PREFIXES[i][0])===0){kl[e.key]=APPS[PREFIXES[i][1]][1];break;}}});
+  return {databases:dl,keys:kl};
 }
 
 function readLocalStorage(){
-  var out={},i,k;
-  try{for(i=0;i<localStorage.length;i++){k=localStorage.key(i);out[k]=localStorage.getItem(k);}}catch(e){}
+  var out=[],i,k;
+  try{for(i=0;i<localStorage.length;i++){k=localStorage.key(i);if(k==null||isIgnored(k))continue;var val=localStorage.getItem(k);out.push({key:k,value:val==null?"":val});}}catch(e){}
+  out.sort(function(a,b){return a.key.localeCompare(b.key);});
   return out;
 }
 function openDb(name,version,upgrade){
   return new Promise(function(res,rej){
     var r=version?indexedDB.open(name,version):indexedDB.open(name);
     r.onupgradeneeded=function(){if(upgrade)upgrade(r.result,r.transaction);};
-    r.onsuccess=function(){res(r.result);};
+    r.onsuccess=function(){var db=r.result;db.onversionchange=function(){db.close();};res(db);};
     r.onerror=function(){rej(r.error);};
     r.onblocked=function(){rej(new Error("blocked"));};
   });
@@ -113,21 +187,21 @@ function openDb(name,version,upgrade){
 async function readDb(name){
   var db=await openDb(name);
   try{
-    var names=Array.prototype.slice.call(db.objectStoreNames),stores=[];
+    var names=Array.prototype.slice.call(db.objectStoreNames),raw=[],stores=[];
     if(names.length){
       var tx=db.transaction(names,"readonly");
-      var raw=[];
       for(var i=0;i<names.length;i++){
         var os=tx.objectStore(names[i]),indexes=[],j;
-        for(j=0;j<os.indexNames.length;j++){var ix=os.index(os.indexNames[j]);indexes.push({name:ix.name,keyPath:ix.keyPath,unique:ix.unique,multiEntry:ix.multiEntry});}
+        for(j=0;j<os.indexNames.length;j++){var ix=os.index(os.indexNames[j]);indexes.push({name:ix.name,keyPath:Array.isArray(ix.keyPath)?ix.keyPath.slice():ix.keyPath,unique:ix.unique,multiEntry:ix.multiEntry});}
         var ks=await req(os.getAllKeys()),vs=await req(os.getAll());
-        raw.push({name:os.name,keyPath:os.keyPath===undefined?null:os.keyPath,autoIncrement:!!os.autoIncrement,indexes:indexes,ks:ks,vs:vs});
+        var kp=os.keyPath;
+        raw.push({name:os.name,keyPath:kp==null?null:Array.isArray(kp)?kp.slice():kp,autoIncrement:!!os.autoIncrement,indexes:indexes,ks:ks,vs:vs});
       }
       await txDone(tx);
       for(var q=0;q<raw.length;q++){
-        var rr=raw[q],entries=[];
-        for(var z=0;z<rr.vs.length;z++){entries.push({key:await encode(rr.ks[z]),value:await encode(rr.vs[z])});}
-        stores.push({name:rr.name,keyPath:rr.keyPath,autoIncrement:rr.autoIncrement,indexes:rr.indexes,entries:entries});
+        var rr=raw[q],records=[];
+        for(var z=0;z<rr.vs.length;z++){records.push({key:await encode(rr.ks[z],name+"/"+rr.name+" key"),value:await encode(rr.vs[z],name+"/"+rr.name)});}
+        stores.push({name:rr.name,keyPath:rr.keyPath,autoIncrement:rr.autoIncrement,indexes:rr.indexes,records:records});
       }
     }
     return {name:db.name,version:db.version,stores:stores};
@@ -138,7 +212,8 @@ async function readIndexedDB(){
   try{
     if(!self.indexedDB||typeof indexedDB.databases!=="function")return out;
     var list=await indexedDB.databases();
-    for(var i=0;i<list.length;i++){if(!list[i]||!list[i].name)continue;try{out.push(await readDb(list[i].name));}catch(e){}}
+    var names=list.map(function(i){return i&&i.name;}).filter(function(n){return typeof n==="string"&&!isIgnored(n);}).sort(function(a,b){return a.localeCompare(b);});
+    for(var i=0;i<names.length;i++){try{out.push(await readDb(names[i]));}catch(e){}}
   }catch(e){}
   return out;
 }
@@ -153,25 +228,43 @@ exportBtn.addEventListener("click",async function(){
   exportBtn.disabled=true;status("Preparing backup\u2026");
   try{
     var ls=readLocalStorage(),dbs=await readIndexedDB();
-    var data={format:FORMAT,version:1,exportedAt:new Date().toISOString(),origin:location.origin,localStorage:ls,indexedDB:dbs};
-    var n=Object.keys(ls).length;
-    download(JSON.stringify(data,null,2),"pocket-kit-apps-backup-"+fileDate()+".json");
-    if(!n&&!dbs.length)status("Backup file created. There was no saved data yet.");
-    else status("Exported "+plural(n,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+".");
+    var data={format:FORMAT,version:1,exportedAt:new Date().toISOString(),origin:location.origin,note:NOTE,labels:labelsFor(dbs,ls),indexedDB:dbs,localStorage:ls};
+    download(JSON.stringify(data,null,2),"apps-backup-"+fileDate()+".json");
+    if(!ls.length&&!dbs.length)status("Backup file created. There was no saved data yet.");
+    else status("Exported "+plural(ls.length,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+".");
   }catch(e){status("Export failed: "+(e&&e.message?e.message:e));}
   exportBtn.disabled=false;
 });
 
-function validate(d){
-  if(!d||typeof d!=="object"||d.format!==FORMAT)throw new Error("This file is not a Pocket Kit Apps backup.");
-  if(d.version!==1)throw new Error("This backup uses an unsupported version ("+d.version+").");
-  if(!d.localStorage||typeof d.localStorage!=="object"||Array.isArray(d.localStorage))throw new Error("The backup is missing its localStorage data.");
-  if(d.indexedDB!==undefined&&!Array.isArray(d.indexedDB))throw new Error("The backup's IndexedDB data is damaged.");
-  (d.indexedDB||[]).forEach(function(db){
-    if(!db||typeof db.name!=="string"||!db.name||!Array.isArray(db.stores))throw new Error("The backup's IndexedDB data is damaged.");
-    db.stores.forEach(function(s){if(!s||typeof s.name!=="string"||!Array.isArray(s.entries))throw new Error("The backup's IndexedDB data is damaged.");});
+function bad(msg){return new Error(msg);}
+function checkDbList(list,recordsKey){
+  if(!Array.isArray(list))throw bad("The backup's IndexedDB data is damaged.");
+  list.forEach(function(db){
+    if(!isObj(db)||typeof db.name!=="string"||!db.name||!Array.isArray(db.stores))throw bad("The backup's IndexedDB data is damaged.");
+    db.stores.forEach(function(s){if(!isObj(s)||typeof s.name!=="string"||!Array.isArray(s[recordsKey]))throw bad("The backup's IndexedDB data is damaged.");});
   });
-  return d;
+}
+/* Returns {legacy, localStorage:[{key,value}], indexedDB:[{name,version,stores:[{name,keyPath,autoIncrement,indexes,records:[{key,value}]}]}]} */
+function parseBackup(text){
+  var d;
+  try{d=JSON.parse(text);}catch(e){throw bad("that file is not valid JSON.");}
+  if(!isObj(d))throw bad("this file is not a Pocket Kit Apps backup.");
+  if(d.version!==1)throw bad("this backup uses an unsupported version ("+d.version+").");
+  if(d.format===FORMAT){
+    if(!Array.isArray(d.localStorage))throw bad("the backup is missing its data.");
+    d.localStorage.forEach(function(e){if(!isObj(e)||typeof e.key!=="string"||typeof e.value!=="string")throw bad("the backup's localStorage data is damaged.");});
+    if(d.indexedDB===undefined)d.indexedDB=[];
+    checkDbList(d.indexedDB,"records");
+    return {legacy:false,localStorage:d.localStorage,indexedDB:d.indexedDB};
+  }
+  if(d.format===LEGACY_FORMAT){
+    if(!isObj(d.localStorage)||Array.isArray(d.localStorage))throw bad("the backup is missing its localStorage data.");
+    if(d.indexedDB===undefined)d.indexedDB=[];
+    checkDbList(d.indexedDB,"entries");
+    return {legacy:true,localStorage:Object.keys(d.localStorage).map(function(k){return {key:k,value:String(d.localStorage[k])};}),
+      indexedDB:d.indexedDB.map(function(db){return {name:db.name,version:db.version,stores:db.stores.map(function(s){return {name:s.name,keyPath:s.keyPath,autoIncrement:s.autoIncrement,indexes:s.indexes||[],records:s.entries};})};})};
+  }
+  throw bad("this file is not a Pocket Kit Apps backup.");
 }
 function deleteDb(name){
   return new Promise(function(res,rej){
@@ -181,7 +274,7 @@ function deleteDb(name){
     r.onblocked=function(){rej(new Error("\""+name+"\" is open in another tab or app. Close it and try again."));};
   });
 }
-async function restoreDb(info){
+async function restoreDb(info,dec){
   await deleteDb(info.name);
   var version=Math.max(1,Math.floor(Number(info.version))||1);
   var db=await openDb(info.name,version,function(d){
@@ -197,9 +290,9 @@ async function restoreDb(info){
       var tx=db.transaction(info.stores.map(function(s){return s.name;}),"readwrite");
       info.stores.forEach(function(s){
         var os=tx.objectStore(s.name);
-        s.entries.forEach(function(en){
-          var value=decode(en.value);
-          if(os.keyPath!==null)os.put(value);else os.put(value,decode(en.key));
+        s.records.forEach(function(rec){
+          var value=dec(rec.value);
+          if(os.keyPath==null)os.put(value,dec(rec.key));else os.put(value);
         });
       });
       await txDone(tx);
@@ -208,14 +301,15 @@ async function restoreDb(info){
 }
 async function importFile(file){
   var data;
-  try{data=validate(JSON.parse(await file.text()));}
-  catch(e){status(e instanceof SyntaxError?"Restore failed: that file is not valid JSON.":"Restore failed: "+e.message);return;}
-  var lsKeys=Object.keys(data.localStorage),dbs=data.indexedDB||[];
-  var msg="Restore "+plural(lsKeys.length,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+" from this backup?\n\nMatching keys and databases on this device will be overwritten.";
+  try{data=parseBackup(await file.text());}
+  catch(e){status("Restore failed: "+e.message);return;}
+  var dec=data.legacy?decodeLegacy:decode;
+  var ls=data.localStorage,dbs=data.indexedDB;
+  var msg="Restore "+plural(ls.length,"localStorage item","localStorage items")+" and "+plural(dbs.length,"IndexedDB database","IndexedDB databases")+" from this backup?\n\nMatching keys and databases on this device will be overwritten.";
   if(!window.confirm(msg)){status("Restore cancelled. Nothing was changed.");return;}
   var lsOk=0,dbOk=0,errors=[];
-  lsKeys.forEach(function(k){try{localStorage.setItem(k,String(data.localStorage[k]));lsOk++;}catch(e){errors.push("localStorage "+k);}});
-  for(var i=0;i<dbs.length;i++){try{await restoreDb(dbs[i]);dbOk++;}catch(e){errors.push(dbs[i].name+" ("+(e&&e.message?e.message:"error")+")");}}
+  ls.forEach(function(e){try{localStorage.setItem(e.key,e.value);lsOk++;}catch(err){errors.push("localStorage "+e.key);}});
+  for(var i=0;i<dbs.length;i++){try{await restoreDb(dbs[i],dec);dbOk++;}catch(e){errors.push(dbs[i].name+" ("+(e&&e.message?e.message:"error")+")");}}
   var out="Restored "+plural(lsOk,"localStorage item","localStorage items")+" and "+plural(dbOk,"IndexedDB database","IndexedDB databases")+".";
   if(errors.length)out+=" Could not restore: "+errors.join(", ")+".";
   else out+=" Reopen any open apps to see the restored data.";
